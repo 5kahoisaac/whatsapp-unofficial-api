@@ -1,0 +1,14 @@
+node_modules/
+dist/
+coverage/
+.env
+.env.*
+!.env.example
+# WhatsApp session state — NEVER commit. Contains credentials for the linked account.
+.wwebjs_auth/
+.wwebjs_cache/
+sessions/
+media/
+logs/
+*.log
+.DS_Store

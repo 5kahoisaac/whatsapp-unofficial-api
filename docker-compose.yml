@@ -1,0 +1,32 @@
+services:
+  gateway:
+    build: .
+    container_name: whatsapp-gateway
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      HEADLESS: "true"
+      SESSION_PATH: /app/.wwebjs_auth
+      MEDIA_PATH: /app/media
+      CHROME_EXECUTABLE_PATH: /usr/bin/chromium
+      PUPPETEER_ARGS: "--no-sandbox,--disable-setuid-sandbox,--disable-dev-shm-usage,--disable-gpu"
+    ports:
+      - "${PORT:-3000}:3000"
+    volumes:
+      # Named volumes, not bind mounts: the session survives rebuilds and the
+      # credentials never land in the working tree.
+      - wa-session:/app/.wwebjs_auth
+      - wa-media:/app/media
+    # Chromium needs more than the default 64MB of /dev/shm or it crashes tabs.
+    shm_size: "1gb"
+    security_opt:
+      - seccomp=unconfined
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  wa-session:
+  wa-media:

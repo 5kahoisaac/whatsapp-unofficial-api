@@ -1,0 +1,10 @@
+node_modules
+dist
+coverage
+.git
+.env
+.wwebjs_auth
+.wwebjs_cache
+sessions
+media
+logs
