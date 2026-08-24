@@ -2,11 +2,12 @@ import type { FastifyPluginAsync } from 'fastify';
 import { z } from 'zod';
 
 import { whatsapp } from '../../client/whatsapp-client.js';
-import { mapChat } from '../../events/entity-mapper.js';
 import { mapMessage } from '../../events/message-mapper.js';
+import { serializedId } from '../../utils/wa-id.js';
 import { describeStoredMedia, downloadMessageMedia } from '../../utils/media.js';
 import { chatIdSchema, listChatsQuerySchema, listMessagesQuerySchema } from '../schemas.js';
 import { envelope, errorResponseSchema, ok } from '../response.js';
+import { mapChat } from '../../events/entity-mapper.js';
 import { chatSchema, messageSchema } from '../dto-schemas.js';
 
 export const chatRoutes: FastifyPluginAsync = async (app) => {
@@ -22,14 +23,29 @@ export const chatRoutes: FastifyPluginAsync = async (app) => {
       },
     },
     handler: async (request) => {
-      const { limit, type } = request.query as { limit: number; type: 'all' | 'private' | 'group' };
+      const { limit, offset, type, includeEmpty } = request.query as {
+        limit: number;
+        offset: number;
+        type: 'all' | 'private' | 'group';
+        includeEmpty: boolean;
+      };
 
-      const chats = (await whatsapp.getChats())
+      const matching = (await whatsapp.getChatSummaries())
+        .filter((chat) => includeEmpty || chat.hasActivity)
         .filter((chat) => (type === 'all' ? true : type === 'group' ? chat.isGroup : !chat.isGroup))
-        .slice(0, limit)
-        .map(mapChat);
+        // Most recent first, the way WhatsApp orders them.
+        .sort((a, b) => (b.timestamp ?? 0) - (a.timestamp ?? 0));
 
-      return ok(chats, { count: chats.length, limit, type });
+      const page = matching.slice(offset, offset + limit);
+
+      return ok(page, {
+        count: page.length,
+        total: matching.length,
+        limit,
+        offset,
+        type,
+        hasMore: offset + page.length < matching.length,
+      });
     },
   });
 
@@ -63,38 +79,57 @@ export const chatRoutes: FastifyPluginAsync = async (app) => {
     },
     handler: async (request) => {
       const { chatId } = request.params as { chatId: string };
-      const { limit, before, download } = request.query as {
+      const { limit, before, download, offset } = request.query as {
         limit: number;
         before?: number;
         download: boolean;
+        offset: number;
       };
 
       // whatsapp-web.js has no cursor API, so `before` is applied after the
       // fetch. Over-fetch a little so filtering still returns a full page.
-      const raw = await whatsapp.fetchMessages(chatId, before ? Math.min(limit * 3, 200) : limit);
+      // whatsapp-web.js has no cursor API, so paging is applied after the
+      // fetch. Pull enough to cover the requested window.
+      const raw = await whatsapp.fetchMessages(chatId, Math.min(offset + limit * 2, 500));
 
-      const filtered = raw
+      const ordered = raw
         .filter((message) => (before ? message.timestamp < before : true))
-        .sort((a, b) => b.timestamp - a.timestamp)
-        .slice(0, limit);
+        .sort((a, b) => b.timestamp - a.timestamp);
+
+      const filtered = ordered.slice(offset, offset + limit);
 
       // Media is looked up on disk, not re-downloaded — rendering a page of
       // history must not pull megabytes from WhatsApp. `download=true` opts in
       // to fetching anything not already stored.
-      const messages = await Promise.all(
+      const mapped = await Promise.all(
         filtered.map(async (message) =>
           mapMessage(
             message,
             message.hasMedia
               ? download
                 ? await downloadMessageMedia(message)
-                : await describeStoredMedia(message.id._serialized)
+                : await describeStoredMedia(serializedId(message.id))
               : null,
           ),
         ),
       );
 
-      return ok(messages, { count: messages.length, limit, before: before ?? null, download });
+      // Some messages come back with no id. Left blank they collide, and any
+      // dedupe or keyed render collapses them into a single row — give each a
+      // stable positional fallback instead.
+      const messages = mapped.map((message, index) =>
+        message.id ? message : { ...message, id: `${chatId}:${message.timestamp}:${offset + index}` },
+      );
+
+      return ok(messages, {
+        count: messages.length,
+        total: ordered.length,
+        limit,
+        offset,
+        before: before ?? null,
+        download,
+        hasMore: offset + messages.length < ordered.length,
+      });
     },
   });
 

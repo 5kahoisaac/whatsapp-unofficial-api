@@ -118,9 +118,12 @@ export const chatSchema = z.object({
       type: z.string(),
       timestamp: z.number(),
       fromMe: z.boolean(),
+      ack: z.number().nullable(),
+      author: z.string().nullable(),
     })
     .nullable(),
   participantCount: z.number().nullable(),
+  hasActivity: z.boolean().describe('False for a contact with no conversation yet'),
 });
 
 export const contactSchema = z.object({

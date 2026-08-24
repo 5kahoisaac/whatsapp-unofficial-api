@@ -4,6 +4,7 @@ import { env } from '../config/env.js';
 import { eventLogger } from '../logger.js';
 import type { MediaDto } from '../types/dto.js';
 import { downloadMessageMedia } from '../utils/media.js';
+import { serializedId } from '../utils/wa-id.js';
 import { bus } from './bus.js';
 import { dispatchMessageWebhook } from './webhook.js';
 import { describeMessage, mapMessage, passesInboundFilter, toLogEntry } from './message-mapper.js';
@@ -63,9 +64,9 @@ export function registerMessageHandlers(client: WAClient): void {
 
   client.on('message_ack', (message: Message, ack: number) => {
     try {
-      eventLogger.debug({ messageId: message.id._serialized, ack }, 'ack update');
+      eventLogger.debug({ messageId: serializedId(message.id), ack }, 'ack update');
       bus.publish('message_ack', {
-        messageId: message.id._serialized,
+        messageId: serializedId(message.id),
         chatId: message.fromMe ? message.to : message.from,
         ack,
       });
@@ -76,10 +77,10 @@ export function registerMessageHandlers(client: WAClient): void {
 
   client.on('message_revoke_everyone', (_after: Message, before?: Message | null) => {
     try {
-      eventLogger.info({ messageId: before?.id._serialized ?? null }, 'message revoked for everyone');
+      eventLogger.info({ messageId: serializedId(before?.id) || null }, 'message revoked for everyone');
       bus.publish('message_revoked', {
         scope: 'everyone',
-        messageId: before?.id._serialized ?? null,
+        messageId: serializedId(before?.id) || null,
         chatId: before?.from ?? null,
       });
     } catch (error) {
@@ -89,10 +90,10 @@ export function registerMessageHandlers(client: WAClient): void {
 
   client.on('message_revoke_me', (message: Message) => {
     try {
-      eventLogger.info({ messageId: message.id._serialized }, 'message revoked for me');
+      eventLogger.info({ messageId: serializedId(message.id) }, 'message revoked for me');
       bus.publish('message_revoked', {
         scope: 'me',
-        messageId: message.id._serialized,
+        messageId: serializedId(message.id),
         chatId: message.from ?? null,
       });
     } catch (error) {
@@ -101,6 +102,6 @@ export function registerMessageHandlers(client: WAClient): void {
   });
 
   client.on('media_uploaded', (message: Message) => {
-    eventLogger.debug({ messageId: message.id._serialized }, 'media uploaded');
+    eventLogger.debug({ messageId: serializedId(message.id) }, 'media uploaded');
   });
 }

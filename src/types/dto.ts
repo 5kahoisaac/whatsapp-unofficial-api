@@ -96,8 +96,15 @@ export interface ChatDto {
   isPinned: boolean;
   unreadCount: number;
   timestamp: number | null;
-  lastMessage: Pick<MessageDto, 'id' | 'body' | 'type' | 'timestamp' | 'fromMe'> | null;
+  lastMessage:
+    | (Pick<MessageDto, 'id' | 'body' | 'type' | 'timestamp' | 'fromMe' | 'ack'> & {
+        /** Sender JID inside a group, for the "Name:" prefix. Null in 1:1 chats. */
+        author: string | null;
+      })
+    | null;
   participantCount: number | null;
+  /** False for a contact that has a Chat model but no conversation yet. */
+  hasActivity: boolean;
 }
 
 export interface ContactDto {

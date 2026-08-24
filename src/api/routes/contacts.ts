@@ -20,14 +20,43 @@ export const contactRoutes: FastifyPluginAsync = async (app) => {
       },
     },
     handler: async (request) => {
-      const { limit, onlyMyContacts } = request.query as { limit: number; onlyMyContacts: boolean };
+      const { limit, offset, onlyMyContacts } = request.query as {
+        limit: number;
+        offset: number;
+        onlyMyContacts: boolean;
+      };
 
-      const contacts = (await whatsapp.getContacts())
-        .filter((contact) => (onlyMyContacts ? contact.isMyContact : true))
-        .slice(0, limit)
-        .map(mapContact);
+      const matching = (await whatsapp.getContacts()).filter((contact) =>
+        onlyMyContacts ? contact.isMyContact : true,
+      );
 
-      return ok(contacts, { count: contacts.length, limit });
+      const page = matching.slice(offset, offset + limit).map(mapContact);
+
+      return ok(page, {
+        count: page.length,
+        total: matching.length,
+        limit,
+        offset,
+        hasMore: offset + page.length < matching.length,
+      });
+    },
+  });
+
+  app.get('/contacts/:contactId/avatar', {
+    schema: {
+      tags: ['contacts'],
+      summary: 'Profile picture URL for a contact or group',
+      description: 'Returns null when the picture is unset or not visible to this account.',
+      params: z.object({ contactId: z.string() }),
+      response: {
+        200: envelope(z.object({ id: z.string(), url: z.string().nullable() })),
+        401: errorResponseSchema,
+        503: errorResponseSchema,
+      },
+    },
+    handler: async (request) => {
+      const { contactId } = request.params as { contactId: string };
+      return ok({ id: contactId, url: await whatsapp.getProfilePicUrl(contactId) });
     },
   });
 

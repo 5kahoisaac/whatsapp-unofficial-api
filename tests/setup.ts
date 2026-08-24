@@ -9,3 +9,5 @@ process.env.LOG_PRETTY = 'false';
 process.env.SEND_MIN_INTERVAL_MS = '0';
 process.env.MEDIA_PATH = './tests/.tmp-media';
 process.env.SESSION_PATH = './tests/.tmp-session';
+process.env.DASHBOARD_PASSWORD = 'dashboard-master-password';
+process.env.DASHBOARD_COOKIE_SECRET = 'test-cookie-secret-0123456789';

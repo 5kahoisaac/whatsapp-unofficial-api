@@ -3,6 +3,7 @@ import type { Message } from 'whatsapp-web.js';
 import { env } from '../config/env.js';
 import type { MediaDto, MessageDto, QuotedMessageDto } from '../types/dto.js';
 import { truncateForLog } from '../utils/redact.js';
+import { serializedId } from '../utils/wa-id.js';
 
 const STATUS_BROADCAST_JID = 'status@broadcast';
 
@@ -15,7 +16,7 @@ async function mapQuoted(message: Message): Promise<QuotedMessageDto | null> {
   try {
     const quoted = await message.getQuotedMessage();
     return {
-      id: quoted.id._serialized,
+      id: serializedId(quoted.id),
       from: quoted.from ?? null,
       type: quoted.type,
       body: quoted.body || null,
@@ -41,24 +42,24 @@ export async function mapMessage(message: Message, media: MediaDto | null): Prom
   const hasCaption = message.hasMedia && Boolean(message.body);
 
   return {
-    id: message.id._serialized,
+    id: serializedId(message.id),
     sessionId: env.SESSION_ID,
     chatId: chatId ?? '',
     from: message.from ?? null,
     to: message.to ?? null,
     author: isGroup ? (message.author ?? null) : null,
-    fromMe: message.fromMe,
+    fromMe: Boolean(message.fromMe),
     isGroup,
-    type: message.type,
-    timestamp: message.timestamp,
+    type: message.type ?? 'unknown',
+    timestamp: Number.isFinite(message.timestamp) ? message.timestamp : 0,
     body: message.hasMedia ? null : message.body || null,
     caption: hasCaption ? message.body : null,
-    hasMedia: message.hasMedia,
+    hasMedia: Boolean(message.hasMedia),
     media,
-    isForwarded: message.isForwarded ?? false,
-    forwardingScore: message.forwardingScore ?? 0,
-    isStatus: message.isStatus ?? chatId === STATUS_BROADCAST_JID,
-    isEphemeral: message.isEphemeral ?? false,
+    isForwarded: Boolean(message.isForwarded),
+    forwardingScore: Number.isFinite(message.forwardingScore) ? message.forwardingScore : 0,
+    isStatus: Boolean(message.isStatus ?? chatId === STATUS_BROADCAST_JID),
+    isEphemeral: Boolean(message.isEphemeral),
     mentionedIds: (message.mentionedIds ?? []).map(String),
     quoted: await mapQuoted(message),
     location: message.location
@@ -69,7 +70,7 @@ export async function mapMessage(message: Message, media: MediaDto | null): Prom
         }
       : null,
     vcards: message.vCards ?? [],
-    ack: message.ack ?? null,
+    ack: Number.isFinite(message.ack) ? message.ack : null,
     links: (message.links ?? []).map((link) => link.link),
   };
 }

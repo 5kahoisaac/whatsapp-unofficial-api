@@ -5,7 +5,9 @@ Chromium via [whatsapp-web.js](https://github.com/pedroslopez/whatsapp-web.js) �
 documented HTTP + WebSocket API.
 
 QR login, persistent sessions, full inbound message capture (text, media, location, contacts,
-reactions, polls), structured logging, and outbound messaging to any chat or group.
+reactions, polls), structured logging, and outbound messaging to any chat or group. Ships with
+signed **webhooks**, an **OpenAPI 3.1** reference at `/docs`, and a password-gated **web dashboard**
+at `/app`.
 
 ---
 
@@ -117,9 +119,10 @@ required. In Docker the variables come from compose's `env_file`, so no `.env` e
 | `src/client/` | Client lifecycle, session state machine, reconnect, paced send queue. |
 | `src/events/` | wwebjs listeners, `Message` → `MessageDto` mapping, in-process bus. |
 | `src/api/` | Fastify app, routes, request schemas, response envelope. |
-| `src/middleware/` | API-key auth (constant-time compare). |
+| `src/middleware/` | API-key auth and dashboard session auth (both constant-time). |
 | `src/types/` | Public DTOs. Nothing leaks Puppeteer or wwebjs internals. |
-| `src/utils/` | Media download/retention, SSRF + traversal guards, backoff, log redaction. |
+| `src/utils/` | Media download/retention, SSRF + traversal guards, backoff, log redaction, id normalisation. |
+| `web/` | Svelte 5 + Tailwind dashboard, built by Vite and served at `/app`. |
 
 Three boundaries are load-bearing:
 
@@ -217,14 +220,30 @@ response is per-recipient, so one failure doesn't hide the rest:
 
 | Method | Path | Notes |
 |---|---|---|
-| `GET` | `/chats?limit=&type=all\|private\|group` | With last message and unread count. |
+| `GET` | `/chats?limit=&offset=&type=all\|private\|group&includeEmpty=` | Newest first, paginated. |
 | `GET` | `/chats/:chatId` | One chat. |
-| `GET` | `/chats/:chatId/messages?limit=&before=&download=` | Newest first. `before` is unix seconds. |
+| `GET` | `/chats/:chatId/messages?limit=&offset=&before=&download=` | Newest first, paginated. |
 | `POST` | `/chats/:chatId/seen` | Mark read. |
 | `POST` | `/chats/:chatId/typing` | `{"state":"typing"\|"recording"\|"clear"}`. |
-| `GET` | `/contacts?limit=&onlyMyContacts=` | Contact directory. |
+| `GET` | `/contacts?limit=&offset=&onlyMyContacts=` | Contact directory, paginated. |
 | `GET` | `/contacts/:contactId` | One contact. |
+| `GET` | `/contacts/:contactId/avatar` | Profile picture URL, or `null` if unset/private. |
 | `GET` | `/media/:name` | Downloaded media. Authenticated; served only from `MEDIA_PATH`. |
+
+List endpoints page with `limit`/`offset` and report `meta.total` plus `meta.hasMore`, so a client
+can load incrementally rather than pulling thousands of rows at once.
+
+**`/chats` returns only chats with real activity.** WhatsApp keeps a `Chat` model for every contact
+in your address book; listing those turns a conversation list into a phone book. Pass
+`includeEmpty=true` for the raw set.
+
+### Diagnostics
+
+| Method | Path | Notes |
+|---|---|---|
+| `GET` | `/diagnostics/config` | Non-secret runtime config (webhook target origin, limits, media settings). |
+| `GET` | `/diagnostics/self-test` | Exercises every read endpoint; per-endpoint pass/fail and timing. Read-only. |
+| `POST` | `/diagnostics/webhook-test` | Sends one signed synthetic `message.received` to `WEBHOOK_URL`. |
 
 **Getting the file from a message.** Media that arrived while the gateway was running is already on
 disk, and `media.url` points at it (`GET /media/:name`, authenticated). History endpoints return
@@ -244,6 +263,9 @@ curl -s -H "x-api-key: $API_KEY" "$BASE/media/<name>" -o file.bin
 
 Voice recordings arrive as `type: "ptt"` (`.ogg`), stickers as `type: "sticker"` (`.webp`), and
 documents keep their original `media.filename`.
+
+Downloads do **not** go through the library's `Message.downloadMedia()` — see
+[WhatsApp Web compatibility](#whatsapp-web-compatibility) for why it fails on the current build.
 
 `chatId` format: `<number>@c.us` for people, `<id>@g.us` for groups.
 
@@ -297,6 +319,75 @@ API_KEY=… node examples/listen.mjs
 
 ---
 
+## Dashboard
+
+A single-page dashboard at **`/app`**, gated by a master password.
+
+```bash
+# in .env
+DASHBOARD_PASSWORD=pick-something-long
+DASHBOARD_COOKIE_SECRET=$(node -e "console.log(require('crypto').randomBytes(32).toString('hex'))")
+```
+
+Then `npm run build && npm run dev` and open http://localhost:3000/app.
+
+| Page | Route | What it does |
+|---|---|---|
+| Session | `#/session` | QR to scan when logged out; account, uptime, restart/logout when linked |
+| Chats | `#/chats/<chatId>?q=&type=` | Chat list, conversation, send text/image/video/document/voice |
+| Contacts | `#/contacts?q=&mine=1` | Searchable directory, one click to message |
+| Profile | `#/profile` | Linked account details |
+| API | `#/api?m=&p=` | Self-test, webhook tester, and an arbitrary request runner |
+
+The chat and contact lists are **virtualised** and page as you scroll, so a few thousand contacts
+cost the same as a screenful. Conversations load the newest 50 messages and page back when you
+scroll to the top. Profile pictures, contact names, and group senders resolve through shared caches
+— one lookup each, however many times a person appears.
+
+Live WebSocket events are **merged into the visible state**, never used as a trigger to refetch: a
+refetch per inbound message is exactly the traffic pattern that gets an account flagged.
+
+**Hash routing**, not history mode: the page is `#/chats/5511…@c.us?q=invoice&type=group`, so filters
+live in the URL and every view is a shareable, reload-safe link — with no server-side catch-all
+rewrite and no base-path configuration.
+
+| Method | Path | Notes |
+|---|---|---|
+| `POST` | `/app/login` | Exchange the master password for a session cookie. Rate-limited 10/min. |
+| `POST` | `/app/logout` | Clear the cookie. |
+| `GET` | `/app/session` | Whether the caller holds a valid dashboard session. |
+
+### Auth
+
+`DASHBOARD_PASSWORD` is exchanged at `POST /app/login` for an **httpOnly, SameSite=Strict** cookie
+holding a stateless HMAC-signed token (`Secure` in production). Every route under `/app/*` checks
+it — an anonymous request gets the login page, never the dashboard bundle, and bundle assets return
+401. The login endpoint is rate-limited to 10/min separately from the global limit, since it guards
+one shared password.
+
+The login page's own CSS and JS are the one exception — they are served without a session, since a
+visitor cannot sign in through an unstyled page that failed to load its script. Those filenames are
+parsed out of `login.html` at startup, so they track Vite's content hashes across builds. The
+dashboard bundle itself stays gated.
+
+That cookie also authenticates the gateway's own API, so **no API key is ever embedded in page
+scripts** — a leaked bundle exposes nothing. `x-api-key` still works for programmatic clients.
+
+Set `DASHBOARD_COOKIE_SECRET` explicitly in production; without it a fresh one is generated per boot
+and every restart signs everyone out. Leave `DASHBOARD_PASSWORD` empty to disable `/app` entirely.
+
+### Stack
+
+Svelte 5 + Tailwind v4, built by Vite to ~12KB gzipped. Svelte compiles to direct DOM updates with
+no virtual-DOM runtime, which suits a small admin panel far better than a React-family library —
+the whole dashboard ships in less JS than React alone would cost.
+
+`npm run build` builds API and SPA together. `npm run dev:web` runs Vite with HMR, proxying API
+calls to a gateway on port 3000.
+
+Voice recording uses `MediaRecorder`, which browsers gate behind a secure context — it works on
+`localhost`, but needs HTTPS on any other host.
+
 ## Docker
 
 ```bash
@@ -318,6 +409,34 @@ The image is multi-stage and runs **non-root** as `gateway`. Notes worth knowing
 
 ---
 
+## WhatsApp Web compatibility
+
+whatsapp-web.js 1.34 is **partly broken** against the WhatsApp Web build shipping today. These were
+diagnosed against a live session; the workarounds live in `src/client/` and `src/utils/wa-id.ts`.
+They matter if you fork this, and they explain code that otherwise looks paranoid.
+
+| Symptom | Cause | Workaround here |
+|---|---|---|
+| Every attachment fails with an opaque `r` | The library passes `id._serialized` into the page, but the minified build stores the serialized id under another key (seen as `$1`), so it looks up `Msg.get(undefined)` | `serializedId()` normalises ids; `downloadMediaById()` runs the download against a correct one |
+| `/chats` returns 7 of 266 chats | `WWebJS.getChats()` maps every chat through `getChatModel` under one `Promise.all`, so a single unserialisable chat rejects the lot | `getChatSummaries()` wraps the helper so failures fall back to a minimal read |
+| Every endpoint 503s forever | `ready` is never emitted on some accounts, though the page is fully usable | A probe promotes the session once the injected helpers answer |
+| `__name is not defined` | The TS loader rewrites named functions through a helper that does not exist in the browser | No transpiled named function enters `page.evaluate`; such code is passed as a **source string** |
+| An `evaluate` returns `undefined` for no reason | The result is structured-cloned, and one live WhatsApp model (`groupMetadata`) poisons the whole return | Only primitives cross back |
+
+### History is limited by WhatsApp, not by this code
+
+A linked device only receives a recent slice of history — about **15 messages per chat** on the
+account this was built against. `loadEarlierMsgs` is driven properly before every fetch, but when
+WhatsApp has nothing more it returns nothing, instantly and without a network call. So
+`hasMore: false` on a chat you know is long is **correct**: the rest of that history lives on your
+phone and is never sent to Web. Scroll-back works for any chat that does have more.
+
+Expect these to shift. The failure modes are logged with enough detail to re-diagnose:
+`src/utils/serialize-error.ts` captures `name`, `code`, `validation`, and a truncated stack rather
+than a bare `message`, which is what made each of the above findable.
+
+---
+
 ## Configuration
 
 Full list with defaults in [`.env.example`](.env.example). The ones that matter most:
@@ -336,6 +455,9 @@ Full list with defaults in [`.env.example`](.env.example). The ones that matter 
 | `MARK_SEEN_ON_RECEIVE` | `false` | Auto-read receipts. |
 | `WEBHOOK_URL` | — (unset) | POST every inbound message to this URL. Empty disables webhooks. |
 | `WEBHOOK_SECRET` | — (unset) | Adds the `x-webhook-signature` HMAC header. Set it. |
+| `DASHBOARD_PASSWORD` | — (unset) | Master password for `/app`. Empty disables the dashboard. |
+| `DASHBOARD_COOKIE_SECRET` | — (unset) | Signs session cookies. Unset means everyone is logged out on restart. |
+| `DASHBOARD_SESSION_HOURS` | `12` | Session lifetime. |
 
 Env is validated by Zod at import time, so a misconfigured container fails at boot rather than on
 the first request.
@@ -365,7 +487,9 @@ the first request.
 | Task | Command |
 |---|---|
 | Dev server (watch) | `npm run dev` |
-| Build | `npm run build` |
+| Dashboard dev (HMR) | `npm run dev:web` |
+| Build (API + SPA) | `npm run build` |
+| Build SPA only | `npm run build:web` |
 | Start built | `npm start` |
 | Test | `npm test` |
 | Coverage | `npm run test:coverage` |
@@ -374,10 +498,10 @@ the first request.
 | Reset session | `npm run session:reset` |
 
 Tests mock the WhatsApp client end-to-end (`tests/helpers/fake-client.ts`), so the suite never
-launches a browser or touches the network. `npm test` runs in about half a second.
+launches a browser or touches the network. 118 tests run in about half a second.
 
 Example clients live in [`examples/`](examples/): `curl.sh`, `listen.mjs` (WebSocket stream),
-`send.py` (stdlib-only Python).
+`send.py` (stdlib-only Python), and `webhook-receiver.mjs` (signature-verifying receiver).
 
 ---
 
@@ -410,7 +534,9 @@ v1 uses whatsapp-web.js anyway because:
   and re-key auth state yourself.
 - **The object model is richer.** `Message`, `Chat`, `Contact` map almost one-to-one onto the DTOs
   here. Baileys hands you protobufs to interpret.
-- **Media handling is built in.** `downloadMedia()` versus decrypting media streams by hand.
+- **Media handling is built in** — in principle. In practice `downloadMedia()` is broken against the
+  current WhatsApp Web build and had to be reimplemented here, so this advantage is thinner than it
+  looks.
 - **Failure modes are more visible.** When WhatsApp Web changes, a Puppeteer selector fails loudly;
   a protocol change in Baileys can fail subtly.
 
@@ -424,15 +550,16 @@ directory, not the API.
 
 Not built, deliberately, and roughly in priority order:
 
-- **Webhooks** — outbound HTTP POST on new message, so consumers don't need a live WebSocket.
 - **Pairing-code login** as an alternative to QR.
 - **Multi-account** — `sessionId` is already threaded through the client layer, so this is additive:
   a session registry plus isolated browser contexts.
 - **BullMQ/Redis outbound queue** for delivery guarantees across restarts.
 - **RemoteAuth** (MongoDB/Redis) for multi-instance session storage.
 - **Prometheus metrics** — messages in/out, session uptime, browser RSS, error counts.
-- **Web dashboard** for QR and chat list.
 - **Dual-mode with the Cloud API**, to give a migration path off this thing.
+
+Built since v1: **webhooks**, the **`/app` dashboard**, **OpenAPI 3.1 docs**, and the
+**diagnostics** endpoints.
 
 ---
 

@@ -1,0 +1,4 @@
+@import 'tailwindcss';
+
+/* Dark mode follows the OS. */
+@custom-variant dark (&:where(.dark, .dark *));

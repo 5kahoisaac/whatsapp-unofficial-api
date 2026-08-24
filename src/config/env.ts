@@ -1,3 +1,5 @@
+import { randomBytes } from 'node:crypto';
+
 import { z } from 'zod';
 
 /**
@@ -5,6 +7,20 @@ import { z } from 'zod';
  * Validation runs at import time so a misconfigured container fails fast at
  * boot rather than on the first request.
  */
+
+/**
+ * Normalise a secret read from the environment.
+ *
+ * Trim, strip one layer of surrounding quotes, then trim again — a quoted value
+ * can hide inner padding, and a CRLF .env leaves a trailing \r. Any of those
+ * makes the byte-length check in passwordMatches fail, which surfaces as the
+ * correct password being rejected.
+ */
+const cleanSecret = (value: string): string =>
+  value
+    .trim()
+    .replace(/^(['"])([\s\S]*)\1$/, '$2')
+    .trim();
 
 const csv = (value: string): string[] =>
   value
@@ -52,6 +68,22 @@ const envSchema = z.object({
   IGNORE_STATUS_BROADCAST: booleanish.default(true),
   MARK_SEEN_ON_RECEIVE: booleanish.default(false),
 
+  // Dashboard. Empty DASHBOARD_PASSWORD disables the /app UI entirely.
+  // Trimmed, and surrounding quotes stripped: a trailing \r from a CRLF .env or
+  // a quoted value would otherwise make the correct password fail the
+  // length check in passwordMatches, which reads as "password rejected".
+  DASHBOARD_PASSWORD: z
+    .string()
+    .default('')
+    .transform(cleanSecret),
+  DASHBOARD_SESSION_HOURS: z.coerce.number().int().positive().max(720).default(12),
+  // Signs dashboard session cookies. Generated per boot when unset, which logs
+  // everyone out on restart — set it explicitly in production.
+  DASHBOARD_COOKIE_SECRET: z
+    .string()
+    .default('')
+    .transform(cleanSecret),
+
   // Webhooks. WEBHOOK_URL is operator-supplied, not caller-supplied, so no SSRF
   // guard applies here — pointing it at localhost is a normal deployment.
   WEBHOOK_URL: z.string().default(''),
@@ -67,6 +99,8 @@ const envSchema = z.object({
 export type Env = z.infer<typeof envSchema> & {
   isProduction: boolean;
   webhookEnabled: boolean;
+  dashboardEnabled: boolean;
+  dashboardCookieSecret: string;
   corsOrigins: string[] | true;
   puppeteerArgs: string[];
   logPretty: boolean;
@@ -91,6 +125,8 @@ function loadEnv(source: NodeJS.ProcessEnv = process.env): Env {
     ...value,
     isProduction: value.NODE_ENV === 'production',
     webhookEnabled: value.WEBHOOK_URL.length > 0,
+    dashboardEnabled: value.DASHBOARD_PASSWORD.length > 0,
+    dashboardCookieSecret: value.DASHBOARD_COOKIE_SECRET || randomBytes(32).toString('hex'),
     corsOrigins: value.CORS_ORIGIN === '*' ? true : csv(value.CORS_ORIGIN),
     puppeteerArgs: args,
     logPretty: value.LOG_PRETTY ?? value.NODE_ENV === 'development',

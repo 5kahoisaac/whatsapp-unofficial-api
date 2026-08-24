@@ -59,17 +59,29 @@ export const listMessagesQuerySchema = z.object({
   before: z.coerce.number().int().positive().optional(),
   /** Fetch media that isn't already on disk. Off by default — it is slow. */
   download: booleanQuery.default(false),
+  /** Skip this many of the newest messages, for scrolling back through history. */
+  offset: z.coerce.number().int().min(0).default(0),
 });
 
 export const messageQuerySchema = z.object({ download: booleanQuery.default(false) });
 
 export const listChatsQuerySchema = z.object({
   limit: z.coerce.number().int().min(1).max(500).default(100),
+  offset: z.coerce.number().int().min(0).default(0),
   type: z.enum(['all', 'private', 'group']).default('all'),
+  /**
+   * WhatsApp keeps a Chat model for every contact, most with no conversation.
+   * Only chats with real activity are returned unless this is set.
+   */
+  includeEmpty: z
+    .union([z.boolean(), z.string()])
+    .transform((v) => (typeof v === 'boolean' ? v : v === 'true'))
+    .default(false),
 });
 
 export const listContactsQuerySchema = z.object({
   limit: z.coerce.number().int().min(1).max(2000).default(500),
+  offset: z.coerce.number().int().min(0).default(0),
   onlyMyContacts: z
     .union([z.boolean(), z.string()])
     .transform((v) => (typeof v === 'boolean' ? v : v === 'true'))

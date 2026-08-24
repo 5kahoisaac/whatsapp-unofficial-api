@@ -97,6 +97,64 @@ async function deliver(payload: WebhookPayload): Promise<void> {
   );
 }
 
+export interface WebhookProbeResult {
+  delivered: boolean;
+  status: number | null;
+  durationMs: number;
+  error: string | null;
+  signed: boolean;
+}
+
+/**
+ * Single delivery attempt used by the dashboard's webhook tester.
+ *
+ * Separate from `deliver` on purpose: no retries, and it reports what happened
+ * instead of swallowing it, so a misconfigured endpoint is visible immediately.
+ */
+export async function probeWebhook(sample: MessageDto): Promise<WebhookProbeResult> {
+  const startedAt = Date.now();
+  const body = JSON.stringify({
+    event: 'message.received',
+    sessionId: sample.sessionId,
+    at: new Date().toISOString(),
+    data: sample,
+  } satisfies WebhookPayload);
+
+  const headers: Record<string, string> = {
+    'content-type': 'application/json',
+    'user-agent': 'whatsapp-web-gateway/0.1',
+    'x-webhook-event': 'message.received',
+    'x-webhook-delivery': sample.id,
+    'x-webhook-test': 'true',
+  };
+  if (env.WEBHOOK_SECRET) headers['x-webhook-signature'] = signPayload(body, env.WEBHOOK_SECRET);
+
+  try {
+    const response = await fetch(env.WEBHOOK_URL, {
+      method: 'POST',
+      headers,
+      body,
+      signal: AbortSignal.timeout(env.WEBHOOK_TIMEOUT_MS),
+    });
+
+    return {
+      delivered: response.ok,
+      status: response.status,
+      durationMs: Date.now() - startedAt,
+      error: response.ok ? null : `Endpoint returned ${response.status}`,
+      signed: Boolean(env.WEBHOOK_SECRET),
+    };
+  } catch (error) {
+    return {
+      delivered: false,
+      status: null,
+      durationMs: Date.now() - startedAt,
+      error: (error as Error).message,
+      signed: Boolean(env.WEBHOOK_SECRET),
+    };
+  }
+}
+
 /**
  * Fire-and-forget POST for an inbound message.
  *

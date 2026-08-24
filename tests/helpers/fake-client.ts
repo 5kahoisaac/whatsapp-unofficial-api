@@ -49,6 +49,7 @@ export function createFakeClient() {
       }),
     ),
     getChats: vi.fn(async () => [] as unknown[]),
+    getChatSummaries: vi.fn(async () => [] as unknown[]),
     getChatById: vi.fn(async () => ({}) as never),
     getContacts: vi.fn(async () => [] as unknown[]),
     fetchMessages: vi.fn(async () => [] as unknown[]),

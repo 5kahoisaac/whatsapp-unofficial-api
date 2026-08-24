@@ -13,6 +13,8 @@ import { env } from '../config/env.js';
 import { logger } from '../logger.js';
 import { requireApiKey } from '../middleware/auth.js';
 import { chatRoutes } from './routes/chats.js';
+import { dashboardRoutes } from './routes/dashboard.js';
+import { diagnosticsRoutes } from './routes/diagnostics.js';
 import { contactRoutes } from './routes/contacts.js';
 import { healthRoutes } from './routes/health.js';
 import { mediaRoutes } from './routes/media.js';
@@ -20,6 +22,7 @@ import { messageRoutes } from './routes/messages.js';
 import { sessionRoutes } from './routes/session.js';
 import { websocketRoutes } from './routes/ws.js';
 import { messageSchema } from './dto-schemas.js';
+import { publicErrorMessage, serializeError } from '../utils/serialize-error.js';
 import { fail } from './response.js';
 
 const MAX_BODY_BYTES = 32 * 1024 * 1024; // room for a base64 media payload
@@ -71,6 +74,8 @@ export async function buildServer() {
         { name: 'contacts', description: 'Contact directory' },
         { name: 'media', description: 'Downloaded media' },
         { name: 'events', description: 'WebSocket stream and outbound webhooks' },
+        { name: 'dashboard', description: 'SPA session auth for the /app UI' },
+        { name: 'diagnostics', description: 'Config inspection, webhook and API self-tests' },
       ],
       // OpenAPI 3.1 documents outbound calls the server makes. This is the
       // webhook contract a receiver implements — it is not a route on this API.
@@ -144,23 +149,50 @@ export async function buildServer() {
       return reply.code(503).send(fail(error.message));
     }
     if (error.validation) {
+      request.log.warn(
+        { path: request.url, err: serializeError(error) },
+        'request failed validation',
+      );
       return reply.code(400).send(fail(error.message));
     }
     if (error.statusCode === 429) {
       return reply.code(429).send(fail('Rate limit exceeded. Slow down — high volume increases ban risk.'));
     }
 
-    request.log.error({ err: error.message, path: request.url }, 'unhandled request error');
-    // Never leak internals: WhatsApp errors routinely embed page state.
-    return reply.code(error.statusCode && error.statusCode < 500 ? error.statusCode : 500).send(
-      fail(error.statusCode && error.statusCode < 500 ? error.message : 'Internal server error'),
+    const serialized = serializeError(error);
+
+    // A response-schema mismatch is a bug in a mapper, not a client error, and
+    // it is otherwise indistinguishable from any other 500 — call it out.
+    const isSerializationFault =
+      serialized.code === 'FST_ERR_RESPONSE_SERIALIZATION' ||
+      serialized.name === 'ResponseSerializationError';
+
+    request.log.error(
+      {
+        path: request.url,
+        method: request.method,
+        err: serialized,
+        ...(isSerializationFault
+          ? { hint: 'A response field did not match its schema — check the mapper in src/events/' }
+          : {}),
+      },
+      isSerializationFault ? 'response did not match its schema' : 'unhandled request error',
     );
+
+    // Never leak internals: WhatsApp errors routinely embed page state.
+    const status = error.statusCode && error.statusCode < 500 ? error.statusCode : 500;
+    return reply
+      .code(status)
+      .send(fail(status < 500 ? publicErrorMessage(error) : 'Internal server error'));
   });
 
   app.setNotFoundHandler((request, reply) => reply.code(404).send(fail(`No route for ${request.method} ${request.url}`)));
 
   // Unauthenticated probe.
   await app.register(healthRoutes);
+
+  // Dashboard: gates itself with a session cookie rather than the API key.
+  await app.register(dashboardRoutes);
 
   // Everything else lives inside an authenticated scope.
   await app.register(async (scope) => {
@@ -179,6 +211,7 @@ export async function buildServer() {
     await scope.register(chatRoutes);
     await scope.register(contactRoutes);
     await scope.register(mediaRoutes);
+    await scope.register(diagnosticsRoutes);
     await scope.register(websocketRoutes);
   });
 

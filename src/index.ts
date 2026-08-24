@@ -6,7 +6,7 @@ import { whatsapp } from './client/whatsapp-client.js';
 import { env } from './config/env.js';
 import { registerMessageHandlers } from './events/handlers.js';
 import { logger } from './logger.js';
-import { sweepExpiredMedia } from './utils/media.js';
+import { setMediaDownloader, sweepExpiredMedia } from './utils/media.js';
 
 const MEDIA_SWEEP_INTERVAL_MS = 60 * 60 * 1000;
 
@@ -22,6 +22,10 @@ async function main(): Promise<void> {
   // Listeners are attached to every client instance, including ones created by
   // a reconnect — so registration happens before the first `start()`.
   whatsapp.onClientCreated(registerMessageHandlers);
+
+  // The media layer downloads through the client, but cannot import it without
+  // closing an import cycle — wire it up here instead.
+  setMediaDownloader((messageId) => whatsapp.downloadMediaById(messageId));
 
   const app = await buildServer();
   await app.listen({ port: env.PORT, host: env.HOST });

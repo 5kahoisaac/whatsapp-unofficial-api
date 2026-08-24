@@ -2,13 +2,14 @@ import { createHash } from 'node:crypto';
 import { mkdir, readdir, stat, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 
-import type { Message, MessageMedia } from 'whatsapp-web.js';
+import type { Message } from 'whatsapp-web.js';
 
 import { env } from '../config/env.js';
 import { mediaLogger } from '../logger.js';
 import type { MediaDto } from '../types/dto.js';
 import { sleep, withTimeout } from './backoff.js';
 import { truncateForLog } from './redact.js';
+import { serializedId } from './wa-id.js';
 
 const DOWNLOAD_TIMEOUT_MS = 60_000;
 const DOWNLOAD_ATTEMPTS = 3;
@@ -47,7 +48,7 @@ export function extensionFor(mimetype: string | null, filename: string | null): 
  * are attacker-influenced. Hash rather than sanitise — no traversal surface.
  */
 export function mediaFilename(messageId: string, mimetype: string | null, filename: string | null): string {
-  const digest = createHash('sha256').update(messageId).digest('hex').slice(0, 32);
+  const digest = createHash('sha256').update(messageId || 'unknown').digest('hex').slice(0, 32);
   return `${digest}${extensionFor(mimetype, filename)}`;
 }
 
@@ -73,6 +74,22 @@ function base64Size(data: string): number {
  * Download a message's media to disk and return its public descriptor.
  * Never throws: a failed download must not drop the message event.
  */
+/**
+ * Injected by the client layer at startup.
+ *
+ * `media` cannot import the client directly — the client imports the mappers,
+ * which would close a cycle — so the downloader is handed in instead.
+ */
+let downloadRawMedia: (messageId: string) => Promise<{
+  data: string;
+  mimetype: string | null;
+  filename: string | null;
+} | null> = async () => null;
+
+export function setMediaDownloader(downloader: typeof downloadRawMedia): void {
+  downloadRawMedia = downloader;
+}
+
 export async function downloadMessageMedia(message: Message): Promise<MediaDto | null> {
   if (!message.hasMedia) return null;
 
@@ -83,22 +100,23 @@ export async function downloadMessageMedia(message: Message): Promise<MediaDto |
   }
 
   try {
-    // whatsapp-web.js commonly returns undefined on the first attempt: the
-    // message event fires before its media is resolved in the page's store.
-    // One retry after a short delay clears most of these.
-    let media: MessageMedia | undefined;
+    // The library's own Message.downloadMedia() addresses the message by
+    // `id._serialized`, which does not exist in the current WhatsApp Web build,
+    // so it fails for every attachment. Go through the client's own downloader,
+    // which uses a correctly serialized id.
+    const messageId = serializedId(message.id);
+    let media: { data: string; mimetype: string | null; filename: string | null } | undefined;
+
     for (let attempt = 1; attempt <= DOWNLOAD_ATTEMPTS; attempt += 1) {
-      media = (await withTimeout(
-        message.downloadMedia(),
-        DOWNLOAD_TIMEOUT_MS,
-        'media download',
-      )) as MessageMedia | undefined;
+      media =
+        (await withTimeout(downloadRawMedia(messageId), DOWNLOAD_TIMEOUT_MS, 'media download')) ??
+        undefined;
 
       if (media?.data) break;
 
       if (attempt < DOWNLOAD_ATTEMPTS) {
         mediaLogger.debug(
-          { messageId: message.id._serialized, attempt },
+          { messageId: serializedId(message.id), attempt },
           'downloadMedia returned no data, retrying',
         );
         await sleep(RETRY_DELAY_MS);
@@ -107,7 +125,7 @@ export async function downloadMessageMedia(message: Message): Promise<MediaDto |
 
     if (!media?.data) {
       mediaLogger.warn(
-        { messageId: message.id._serialized, type: message.type, attempts: DOWNLOAD_ATTEMPTS },
+        { messageId: serializedId(message.id), type: message.type, attempts: DOWNLOAD_ATTEMPTS },
         'downloadMedia returned no data — the media may have expired on WhatsApp servers, ' +
           'or whatsapp-web.js may be out of date for the current WhatsApp Web build',
       );
@@ -117,7 +135,7 @@ export async function downloadMessageMedia(message: Message): Promise<MediaDto |
     const size = base64Size(media.data);
     if (size > env.MAX_MEDIA_SIZE) {
       mediaLogger.warn(
-        { messageId: message.id._serialized, size, limit: env.MAX_MEDIA_SIZE },
+        { messageId: serializedId(message.id), size, limit: env.MAX_MEDIA_SIZE },
         'media exceeds MAX_MEDIA_SIZE, not stored',
       );
       return { ...base, mimetype: media.mimetype ?? null, filename: media.filename ?? null, size, skippedReason: 'too_large' };
@@ -125,7 +143,7 @@ export async function downloadMessageMedia(message: Message): Promise<MediaDto |
 
     const dir = mediaStorageDir();
     await mkdir(dir, { recursive: true });
-    const name = mediaFilename(message.id._serialized, media.mimetype ?? null, media.filename ?? null);
+    const name = mediaFilename(serializedId(message.id), media.mimetype ?? null, media.filename ?? null);
     await writeFile(path.join(dir, name), Buffer.from(media.data, 'base64'));
     invalidateStoredIndex();
 
@@ -140,7 +158,7 @@ export async function downloadMessageMedia(message: Message): Promise<MediaDto |
     const err = error as NodeJS.ErrnoException;
     mediaLogger.warn(
       {
-        messageId: message.id._serialized,
+        messageId: serializedId(message.id),
         type: message.type,
         errName: err.name,
         errCode: err.code,
@@ -191,7 +209,12 @@ function invalidateStoredIndex(): void {
  * Describe media already on disk for a message, without contacting WhatsApp.
  * Returns a descriptor with `skippedReason: 'not_downloaded'` when absent.
  */
-export async function describeStoredMedia(messageId: string): Promise<MediaDto> {
+export async function describeStoredMedia(messageId: string | undefined): Promise<MediaDto> {
+  // Some messages come back without an id; hashing undefined throws.
+  if (!messageId) {
+    return { url: null, mimetype: null, filename: null, size: null, skippedReason: 'not_downloaded' };
+  }
+
   const hash = createHash('sha256').update(messageId).digest('hex').slice(0, 32);
   const name = (await storedMediaIndex()).get(hash);
 

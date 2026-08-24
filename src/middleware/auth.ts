@@ -3,6 +3,7 @@ import { timingSafeEqual } from 'node:crypto';
 import type { FastifyReply, FastifyRequest } from 'fastify';
 
 import { env } from '../config/env.js';
+import { hasDashboardSession } from './dashboard-auth.js';
 
 const API_KEY_HEADER = 'x-api-key';
 
@@ -29,6 +30,10 @@ function extractKey(request: FastifyRequest): string | null {
  * plugin scope, so unprotected routes must opt out by living outside it.
  */
 export async function requireApiKey(request: FastifyRequest, reply: FastifyReply): Promise<void> {
+  // The dashboard authenticates with its own signed session cookie, so its XHRs
+  // never need the API key embedded in page scripts.
+  if (hasDashboardSession(request)) return;
+
   const provided = extractKey(request);
 
   if (!provided || !keyMatches(provided)) {
@@ -36,7 +41,7 @@ export async function requireApiKey(request: FastifyRequest, reply: FastifyReply
     await reply.code(401).send({
       success: false,
       data: null,
-      error: 'Missing or invalid API key. Send it as the x-api-key header.',
+      error: 'Missing or invalid credentials. Send an x-api-key header, or sign in to the dashboard.',
     });
   }
 }
